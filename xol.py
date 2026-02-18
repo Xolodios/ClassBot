@@ -1,30 +1,38 @@
 import telebot
 import requests
 import os
+import sys
 from datetime import datetime, timedelta
 import threading
 import time
 import pytz
 from threading import Lock
 from io import BytesIO
-import socket
-import dns.resolver
+import signal
+import logging
+
+# Настраиваем логирование для отслеживания проблем
+logging.basicConfig(
+    level=logging.INFO,
+    format='%(asctime)s - %(name)s - %(levelname)s - %(message)s',
+    handlers=[
+        logging.StreamHandler(sys.stdout)
+    ]
+)
+logger = logging.getLogger(__name__)
 
 TOKEN = '7770364922:AAG4RPfB6ES_eULlr0JlJuJsyYZWC01gaS4'
-bot = telebot.TeleBot(TOKEN, threaded=True, num_threadings=10)
 
-# УДАЛЯЕМ проблемные прокси
-# proxies = {
-#     'http': 'http://proxy-server:8.8.8.8',
-# }
+# ВАЖНО: для Docker нужно отключить threading и использовать простой polling
+bot = telebot.TeleBot(TOKEN, threaded=False)  # threaded=False для Docker
 
 # WeatherAPI ключ
-WEATHERAPI_KEY = '47b03b29038d4ba58c9155941261002'  # Убедитесь что ключ правильный
+WEATHERAPI_KEY = '47b03b29038d4ba58c9155941261002'
 WEATHERAPI_URL = "https://api.weatherapi.com/v1"
 
 # Структуры данных
-user_data = {}  # {user_id: {"birthdays": {}, "last_message": {...}}}
-global_birthdays = {}  # {"name": (day, month, year)}
+user_data = {}
+global_birthdays = {}
 NOVOSIBIRSK_TZ = pytz.timezone('Asia/Novosibirsk')
 
 # Блокировки и кэш
@@ -32,7 +40,22 @@ data_lock = Lock()
 file_lock = Lock()
 weather_cache = {}
 cache_lock = Lock()
-CACHE_TTL = 600  # 10 минут
+CACHE_TTL = 600
+
+# Флаг для graceful shutdown
+running = True
+
+
+def signal_handler(signum, frame):
+    """Обработка сигналов для graceful shutdown"""
+    global running
+    logger.info("Получен сигнал завершения, останавливаем бота...")
+    running = False
+    sys.exit(0)
+
+
+signal.signal(signal.SIGINT, signal_handler)
+signal.signal(signal.SIGTERM, signal_handler)
 
 
 def load_birthdays():
@@ -42,46 +65,47 @@ def load_birthdays():
         if os.path.exists('birthdays.txt'):
             with open('birthdays.txt', 'r', encoding='utf-8', errors='ignore') as f:
                 for line in f.readlines():
-                    user_id, name, day, month, year = line.strip().split('|')
-                    user_id = int(user_id)
-                    if user_id not in user_data:
-                        init_user_data(user_id)
-                    user_data[user_id]["birthdays"][name] = (
-                        int(day), int(month), int(year) if year != 'None' else None)
+                    if line.strip():
+                        user_id, name, day, month, year = line.strip().split('|')
+                        user_id = int(user_id)
+                        if user_id not in user_data:
+                            init_user_data(user_id)
+                        user_data[user_id]["birthdays"][name] = (
+                            int(day), int(month), int(year) if year != 'None' else None)
+            logger.info(f"Загружены персональные дни рождения")
 
         # Общие дни рождения
         if os.path.exists('global_birthdays.txt'):
             with open('global_birthdays.txt', 'r', encoding='utf-8', errors='ignore') as f:
                 for line in f.readlines():
                     parts = line.strip().split('|')
-                    if len(parts) >= 4:
+                    if len(parts) >= 4 and line.strip():
                         name, day, month, year = parts[0], parts[1], parts[2], parts[3]
                         global_birthdays[name] = (
                             int(day), int(month), int(year) if year != 'None' else None)
+            logger.info(f"Загружены общие дни рождения")
     except Exception as e:
-        print(f"Ошибка загрузки дней рождений: {e}")
+        logger.error(f"Ошибка загрузки дней рождений: {e}")
 
 
-def save_birthdays_async():
-    """Асинхронное сохранение дней рождений"""
-    def save_task():
-        try:
-            # Персональные дни рождения
-            with open('birthdays.txt', 'w', encoding='utf-8') as f:
-                with data_lock:
-                    for user_id, data in user_data.items():
-                        for name, (day, month, year) in data["birthdays"].items():
-                            f.write(f"{user_id}|{name}|{day}|{month}|{year or 'None'}\n")
+def save_birthdays():
+    """Синхронное сохранение дней рождений"""
+    try:
+        # Персональные дни рождения
+        with open('birthdays.txt', 'w', encoding='utf-8') as f:
+            with data_lock:
+                for user_id, data in user_data.items():
+                    for name, (day, month, year) in data["birthdays"].items():
+                        f.write(f"{user_id}|{name}|{day}|{month}|{year or 'None'}\n")
 
-            # Общие дни рождения
-            with open('global_birthdays.txt', 'w', encoding='utf-8') as f:
-                with data_lock:
-                    for name, (day, month, year) in global_birthdays.items():
-                        f.write(f"{name}|{day}|{month}|{year or 'None'}\n")
-        except Exception as e:
-            print(f"Ошибка сохранения дней рождений: {e}")
-
-    threading.Thread(target=save_task, daemon=True).start()
+        # Общие дни рождения
+        with open('global_birthdays.txt', 'w', encoding='utf-8') as f:
+            with data_lock:
+                for name, (day, month, year) in global_birthdays.items():
+                    f.write(f"{name}|{day}|{month}|{year or 'None'}\n")
+        logger.debug("Дни рождения сохранены")
+    except Exception as e:
+        logger.error(f"Ошибка сохранения дней рождений: {e}")
 
 
 def init_user_data(user_id):
@@ -102,7 +126,7 @@ def create_back_button():
 
 
 def create_main_menu_mini():
-    """Создание мини-главного меню (2 кнопки)"""
+    """Создание мини-главного меню"""
     markup = telebot.types.ReplyKeyboardMarkup(resize_keyboard=True)
     markup.add(
         telebot.types.KeyboardButton("🌤 Погода"),
@@ -112,7 +136,7 @@ def create_main_menu_mini():
 
 
 def create_main_menu_full():
-    """Создание полного главного меню (с подробным описанием)"""
+    """Создание полного главного меню"""
     markup = telebot.types.ReplyKeyboardMarkup(resize_keyboard=True)
     markup.add(
         telebot.types.KeyboardButton("/Погода"),
@@ -136,14 +160,16 @@ def create_birthdays_menu():
     return markup
 
 
-def get_weather_data_weatherapi(city):
+def get_weather_data(city):
     """Получение погоды через WeatherAPI"""
     cache_key = f"weather_{city.lower()}"
 
+    # Проверка кэша
     with cache_lock:
         if cache_key in weather_cache:
             cached_time, data = weather_cache[cache_key]
             if time.time() - cached_time < CACHE_TTL:
+                logger.info(f"Использую кэш для {city}")
                 return data
 
     try:
@@ -157,35 +183,32 @@ def get_weather_data_weatherapi(city):
             'alerts': 'no'
         }
 
-        # Убираем прокси, добавляем таймаут
+        logger.info(f"Запрос погоды для {city}")
         response = requests.get(url, params=params, timeout=10)
-        
+
         if response.status_code == 200:
             data = response.json()
             with cache_lock:
                 weather_cache[cache_key] = (time.time(), data)
-            print(f"✅ WeatherAPI успешно для {city}")
+            logger.info(f"✅ Успешно получена погода для {city}")
             return data
-        elif response.status_code == 403:
-            print("⚠️ Доступ к WeatherAPI заблокирован (403)")
-            return None
         else:
-            print(f"⚠️ Ошибка API: {response.status_code}")
+            logger.error(f"Ошибка API: {response.status_code}")
             return None
 
     except requests.exceptions.Timeout:
-        print(f"⚠️ Таймаут для WeatherAPI")
+        logger.error(f"Таймаут при запросе погоды для {city}")
         return None
     except requests.exceptions.ConnectionError:
-        print(f"⚠️ Ошибка подключения к WeatherAPI")
+        logger.error(f"Ошибка подключения при запросе погоды для {city}")
         return None
     except Exception as e:
-        print(f"❌ Ошибка WeatherAPI: {e}")
+        logger.error(f"Ошибка при запросе погоды: {e}")
         return None
 
 
 def format_weather_message(weather_data, username):
-    """Форматирование сообщения о погоде из WeatherAPI"""
+    """Форматирование сообщения о погоде"""
     if not weather_data or 'current' not in weather_data:
         return None, None
 
@@ -193,7 +216,6 @@ def format_weather_message(weather_data, username):
     location = weather_data.get('location', {})
     forecast = weather_data.get('forecast', {}).get('forecastday', [])
 
-    # Текущая погода
     city_name = location.get('name', 'Неизвестный город')
     country = location.get('country', '')
     temp_c = current.get('temp_c', 'Н/Д')
@@ -202,12 +224,10 @@ def format_weather_message(weather_data, username):
     wind_kph = current.get('wind_kph', 'Н/Д')
     condition = current.get('condition', {}).get('text', 'Н/Д')
 
-    # Иконка
     icon_url = current.get('condition', {}).get('icon')
     if icon_url and icon_url.startswith('//'):
         icon_url = 'https:' + icon_url
 
-    # Формируем текст текущей погоды
     if country:
         current_text = (f'🌍 Город: {city_name}, {country}\n'
                         f'🌡 Температура: {temp_c}°C (ощущается {feelslike_c}°C)\n'
@@ -221,7 +241,6 @@ def format_weather_message(weather_data, username):
                         f'💧 Влажность: {humidity}%\n'
                         f'💨 Ветер: {wind_kph} км/ч')
 
-    # Прогноз
     forecast_text = "📅 Прогноз на 3 дня:\n"
 
     if forecast:
@@ -244,169 +263,77 @@ def format_weather_message(weather_data, username):
         forecast_text += "Прогноз временно недоступен"
 
     full_text = f'Привет, {username}!\n\n{current_text}\n\n{forecast_text}'
-
     return full_text, icon_url
 
 
-def send_weather_message(user_id, full_text, icon_url, cached=False):
-    """Отправка сообщения с погодой"""
-    if cached:
-        full_text = f"{full_text}\n\n⏱ (кэшированные данные)"
-
+def send_weather_with_icon(user_id, full_text, icon_url):
+    """Отправка погоды с иконкой"""
     if icon_url:
         try:
-            response = requests.get(icon_url, stream=True, timeout=5)
+            response = requests.get(icon_url, timeout=5)
             if response.status_code == 200:
-                img_data = BytesIO()
-                for chunk in response.iter_content(1024):
-                    img_data.write(chunk)
-                img_data.seek(0)
-
+                img_data = BytesIO(response.content)
                 bot.send_photo(user_id, img_data,
                                caption=full_text,
                                reply_markup=create_back_button())
-            else:
-                bot.send_message(user_id, full_text,
-                                 reply_markup=create_back_button())
+                return
         except Exception as e:
-            print(f"Ошибка загрузки иконки: {e}")
-            bot.send_message(user_id, full_text,
-                             reply_markup=create_back_button())
-    else:
-        bot.send_message(user_id, full_text,
-                         reply_markup=create_back_button())
+            logger.error(f"Ошибка загрузки иконки: {e}")
 
-
-def send_weather_robust(user_id, city, username):
-    """Надежная отправка погоды"""
-    def weather_task():
-        # Проверяем кэш
-        cache_key = f"weather_{city.lower()}"
-        with cache_lock:
-            if cache_key in weather_cache:
-                cached_time, cached_data = weather_cache[cache_key]
-                if time.time() - cached_time < CACHE_TTL:
-                    full_text, icon_url = format_weather_message(cached_data, username)
-                    if full_text:
-                        send_weather_message(user_id, full_text, icon_url, cached=True)
-                        return
-
-        # Получаем свежие данные
-        data = get_weather_data_weatherapi(city)
-
-        if not data:
-            bot.send_message(user_id,
-                           f'❌ Не удалось получить погоду для города "{city}".\n'
-                           f'Проверьте название города или попробуйте позже.',
-                           reply_markup=create_back_button())
-            return
-
-        # Кэшируем
-        with cache_lock:
-            weather_cache[cache_key] = (time.time(), data)
-
-        # Отправляем
-        full_text, icon_url = format_weather_message(data, username)
-        if full_text:
-            send_weather_message(user_id, full_text, icon_url)
-        else:
-            bot.send_message(user_id, f'❌ Ошибка обработки данных погоды для "{city}".',
-                           reply_markup=create_back_button())
-
-    threading.Thread(target=weather_task, daemon=True).start()
-
-
-def check_birthday_reminders():
-    """Проверка дней рождений для напоминаний"""
-    while True:
-        try:
-            today = datetime.now(NOVOSIBIRSK_TZ)
-            tomorrow = today + timedelta(days=1)
-
-            with data_lock:
-                for user_id, data in user_data.items():
-                    reminders = []
-
-                    # Персональные дни рождения
-                    for name, (day, month, year) in data["birthdays"].items():
-                        if (day, month) == (tomorrow.day, tomorrow.month):
-                            age = f" ({tomorrow.year - year} лет)" if year else ""
-                            reminders.append(f"Завтра день рождения у {name}{age}!")
-
-                    # Общие дни рождения
-                    for name, (day, month, year) in global_birthdays.items():
-                        if (day, month) == (tomorrow.day, tomorrow.month):
-                            age = f" ({tomorrow.year - year} лет)" if year else ""
-                            reminders.append(f"Завтра общий день рождения у {name}{age}!")
-
-                    if reminders:
-                        try:
-                            bot.send_message(user_id, "\n".join(reminders))
-                        except:
-                            pass
-
-            # Спим до следующей проверки (в 00:00 по Новосибирску)
-            now = datetime.now(NOVOSIBIRSK_TZ)
-            next_day = now + timedelta(days=1)
-            next_check = NOVOSIBIRSK_TZ.localize(datetime(next_day.year, next_day.month, next_day.day, 0, 0, 0))
-            sleep_seconds = (next_check - now).total_seconds()
-            time.sleep(max(60, sleep_seconds))
-
-        except Exception as e:
-            print(f"Ошибка в check_birthday_reminders: {e}")
-            time.sleep(3600)
+    # Если не получилось с иконкой, отправляем без неё
+    bot.send_message(user_id, full_text, reply_markup=create_back_button())
 
 
 # Обработчики команд
 @bot.message_handler(commands=['start'])
 def start(message):
-    """Полное главное меню с подробным описанием"""
+    """Полное главное меню"""
+    logger.info(f"Пользователь {message.from_user.id} запустил бота")
     markup = create_main_menu_full()
     text = ('👋 Привет! Я бот, который помогает помнить о важном и быть в курсе погоды.\n\n'
             '📌 Вот что я умею:\n'
             '1️⃣ Напоминать о днях рождения\n'
-            '— Просто добавьте имя и дату рождения друга или родственника\n'
-            '— Я сам напомню вам за день до праздника 🎉\n'
-            '— Можно посмотреть весь список или ближайшие дни рождения\n\n'
-            '2️⃣ Показывать погоду\n'
-            '— Мгновенно выдам прогноз по любому городу\n'
-            '— Расскажу: температура, ощущается, влажность, ветер, описание\n'
-            '— А ещё дам прогноз на 3 дня вперёд ☀️🌧🌨\n\n'
+            '2️⃣ Показывать погоду\n\n'
             '👇 Выберите нужный раздел в меню ниже:')
     bot.send_message(message.chat.id, text, reply_markup=markup)
 
 
-@bot.message_handler(commands=['помощь', 'help'])
+@bot.message_handler(commands=['help', 'помощь'])
 def help_command(message):
     """Команда помощи"""
     start(message)
 
 
-@bot.message_handler(commands=['погода', 'weather'])
-def weather_command_handler(message):
+@bot.message_handler(commands=['weather', 'погода'])
+def weather_command(message):
     """Обработчик команды погоды"""
     bot.send_message(message.chat.id, 'Введите название города:',
-                    reply_markup=create_back_button())
-    bot.register_next_step_handler(message, process_custom_city)
+                     reply_markup=create_back_button())
+    bot.register_next_step_handler(message, process_city_input)
 
 
-@bot.message_handler(func=lambda message: message.text in ["🌤 Погода", "/Погода", "Погода"])
-def weather_button_handler(message):
+@bot.message_handler(func=lambda message: message.text in ["🌤 Погода", "/Погода"])
+def weather_button(message):
     """Обработчик кнопки погоды"""
     bot.send_message(message.chat.id, 'Введите название города:',
-                    reply_markup=create_back_button())
-    bot.register_next_step_handler(message, process_custom_city)
+                     reply_markup=create_back_button())
+    bot.register_next_step_handler(message, process_city_input)
 
 
-@bot.message_handler(commands=['дни_рождения', 'birthday'])
-def birthday_command_handler(message):
+@bot.message_handler(commands=['birthday', 'дни_рождения'])
+def birthday_command(message):
     """Обработчик команды дней рождения"""
-    birthday_menu_handler(message)
+    show_birthday_menu(message)
 
 
-@bot.message_handler(func=lambda message: message.text in ["🎂 Дни рождения", "/Дни_рождения", "Дни рождения"])
-def birthday_menu_handler(message):
+@bot.message_handler(func=lambda message: message.text in ["🎂 Дни рождения", "/Дни_рождения"])
+def birthday_button(message):
     """Обработчик кнопки дней рождения"""
+    show_birthday_menu(message)
+
+
+def show_birthday_menu(message):
+    """Показать меню дней рождения"""
     markup = create_birthdays_menu()
     bot.send_message(message.chat.id, "Выберите действие:", reply_markup=markup)
 
@@ -418,111 +345,108 @@ def back_handler(message):
     bot.send_message(message.chat.id, "Главное меню:", reply_markup=markup)
 
 
-@bot.message_handler(func=lambda message: message.text in [
-    "Добавить день рождения",
-    "Мои дни рождения",
-    "Общие дни рождения",
-    "Ближайшие дни рождения"
-])
-def handle_birthday_actions(message):
-    """Обработка действий с днями рождения"""
-    if message.text == "Добавить день рождения":
-        bot.send_message(message.chat.id, "Введите имя человека:",
-                        reply_markup=create_back_button())
-        bot.register_next_step_handler(message, process_name_step)
-    elif message.text == "Мои дни рождения":
-        list_birthdays(message, personal=True)
-    elif message.text == "Общие дни рождения":
-        list_birthdays(message, personal=False)
-    elif message.text == "Ближайшие дни рождения":
-        show_nearest_birthdays(message)
+@bot.message_handler(func=lambda message: message.text == "Добавить день рождения")
+def add_birthday(message):
+    """Добавление дня рождения"""
+    bot.send_message(message.chat.id, "Введите имя человека:",
+                     reply_markup=create_back_button())
+    bot.register_next_step_handler(message, process_birthday_name)
 
 
-def process_name_step(message):
-    """Обработка ввода имени для дня рождения"""
+def process_birthday_name(message):
+    """Обработка имени для дня рождения"""
     if message.text == "🔙 Назад":
-        markup = create_birthdays_menu()
-        bot.send_message(message.chat.id, "Выберите действие:", reply_markup=markup)
+        show_birthday_menu(message)
         return
 
     bot.send_message(message.chat.id,
-                    f"Введите дату рождения для {message.text} (в формате ДД.ММ.ГГГГ, например, 15.05.1990):\n(Год можно пропустить)",
-                    reply_markup=create_back_button())
-    bot.register_next_step_handler(message, process_date_step, message.text)
+                     f"Введите дату рождения для {message.text} (ДД.ММ или ДД.ММ.ГГГГ):",
+                     reply_markup=create_back_button())
+    bot.register_next_step_handler(message, process_birthday_date, message.text)
 
 
-def process_date_step(message, name):
-    """Обработка ввода даты рождения"""
+def process_birthday_date(message, name):
+    """Обработка даты для дня рождения"""
     if message.text == "🔙 Назад":
         bot.send_message(message.chat.id, "Введите имя человека:",
-                        reply_markup=create_back_button())
-        bot.register_next_step_handler(message, process_name_step)
+                         reply_markup=create_back_button())
+        bot.register_next_step_handler(message, process_birthday_name)
         return
 
     try:
-        date_parts = message.text.split('.')
-        if len(date_parts) == 2:
-            day, month = map(int, date_parts)
+        parts = message.text.split('.')
+        if len(parts) == 2:
+            day, month = map(int, parts)
             year = None
-        elif len(date_parts) == 3:
-            day, month, year = map(int, date_parts)
+        elif len(parts) == 3:
+            day, month, year = map(int, parts)
         else:
-            raise ValueError("Неверный формат даты")
+            raise ValueError("Неверный формат")
 
         if not (1 <= day <= 31 and 1 <= month <= 12):
             raise ValueError("Некорректная дата")
 
         user_id = message.chat.id
         init_user_data(user_id)
+
         with data_lock:
             user_data[user_id]["birthdays"][name] = (day, month, year)
 
-        save_birthdays_async()
+        save_birthdays()
 
         age_info = f" (будет {datetime.now().year - year} лет)" if year else ""
-        bot.send_message(user_id, f"✅ День рождения {name} ({day:02d}.{month:02d}{age_info}) сохранен!",
-                        reply_markup=create_back_button())
+        bot.send_message(user_id,
+                         f"✅ День рождения {name} ({day:02d}.{month:02d}{age_info}) сохранен!",
+                         reply_markup=create_back_button())
 
-    except (ValueError, IndexError) as e:
-        print(e)
+        logger.info(f"Пользователь {user_id} добавил день рождения: {name}")
+
+    except (ValueError, IndexError):
         bot.send_message(message.chat.id,
-                        "❌ Ошибка! Введите дату в формате ДД.ММ или ДД.ММ.ГГГГ (например, 15.05 или 15.05.1990)",
-                        reply_markup=create_back_button())
-        bot.register_next_step_handler(message, process_date_step, name)
+                         "❌ Ошибка! Введите дату в формате ДД.ММ или ДД.ММ.ГГГГ",
+                         reply_markup=create_back_button())
+        bot.register_next_step_handler(message, process_birthday_date, name)
 
 
-def list_birthdays(message, personal=True):
-    """Показать список дней рождений"""
+@bot.message_handler(func=lambda message: message.text == "Мои дни рождения")
+def show_my_birthdays(message):
+    """Показать личные дни рождения"""
     user_id = message.chat.id
     init_user_data(user_id)
 
-    if personal:
-        with data_lock:
-            if not user_data[user_id]["birthdays"]:
-                bot.send_message(user_id, "У вас нет сохраненных персональных дней рождений.",
-                                reply_markup=create_back_button())
-                return
-
-            response = "📅 Ваши дни рождения:\n"
-            for name, (day, month, year) in user_data[user_id]["birthdays"].items():
-                age_info = f" (будет {datetime.now().year - year} лет)" if year else ""
-                response += f"• {name}: {day:02d}.{month:02d}{age_info}\n"
-    else:
-        if not global_birthdays:
-            bot.send_message(user_id, "Нет сохраненных общих дней рождений.",
-                            reply_markup=create_back_button())
+    with data_lock:
+        if not user_data[user_id]["birthdays"]:
+            bot.send_message(user_id, "У вас нет сохраненных дней рождений.",
+                             reply_markup=create_back_button())
             return
 
-        response = "📅 Общие дни рождения:\n"
-        with data_lock:
-            for name, (day, month, year) in global_birthdays.items():
-                age_info = f" (будет {datetime.now().year - year} лет)" if year else ""
-                response += f"• {name}: {day:02d}.{month:02d}{age_info}\n"
+        response = "📅 Ваши дни рождения:\n"
+        for name, (day, month, year) in user_data[user_id]["birthdays"].items():
+            age_info = f" (будет {datetime.now().year - year} лет)" if year else ""
+            response += f"• {name}: {day:02d}.{month:02d}{age_info}\n"
 
     bot.send_message(user_id, response, reply_markup=create_back_button())
 
 
-def show_nearest_birthdays(message):
+@bot.message_handler(func=lambda message: message.text == "Общие дни рождения")
+def show_global_birthdays(message):
+    """Показать общие дни рождения"""
+    if not global_birthdays:
+        bot.send_message(message.chat.id, "Нет сохраненных общих дней рождений.",
+                         reply_markup=create_back_button())
+        return
+
+    response = "📅 Общие дни рождения:\n"
+    with data_lock:
+        for name, (day, month, year) in global_birthdays.items():
+            age_info = f" (будет {datetime.now().year - year} лет)" if year else ""
+            response += f"• {name}: {day:02d}.{month:02d}{age_info}\n"
+
+    bot.send_message(message.chat.id, response, reply_markup=create_back_button())
+
+
+@bot.message_handler(func=lambda message: message.text == "Ближайшие дни рождения")
+def show_nearest(message):
     """Показать ближайшие дни рождения"""
     user_id = message.chat.id
     init_user_data(user_id)
@@ -530,115 +454,171 @@ def show_nearest_birthdays(message):
     today = datetime.now(NOVOSIBIRSK_TZ)
     upcoming = []
 
-    # Персональные дни рождения
+    # Личные
     with data_lock:
-        for name, (day, month, year) in user_data.get(user_id, {}).get("birthdays", {}).items():
-            current_year = today.year
-            bday_date = NOVOSIBIRSK_TZ.localize(datetime(current_year, month, day))
+        for name, (day, month, year) in user_data[user_id]["birthdays"].items():
+            bday = NOVOSIBIRSK_TZ.localize(datetime(today.year, month, day))
+            if bday < today:
+                bday = NOVOSIBIRSK_TZ.localize(datetime(today.year + 1, month, day))
+            days = (bday - today).days
+            if 0 <= days <= 30:
+                age = f" ({today.year - year})" if year else ""
+                upcoming.append((days, name, day, month, age, "личный"))
 
-            if bday_date < today:
-                bday_date = NOVOSIBIRSK_TZ.localize(datetime(current_year + 1, month, day))
-
-            days_until = (bday_date - today).days
-
-            if 0 <= days_until <= 30:
-                age_info = f" (исполняется {current_year - year})" if year else ""
-                upcoming.append((days_until, name, day, month, age_info, "личный"))
-
-    # Общие дни рождения
+    # Общие
     with data_lock:
         for name, (day, month, year) in global_birthdays.items():
-            current_year = today.year
-            bday_date = NOVOSIBIRSK_TZ.localize(datetime(current_year, month, day))
-
-            if bday_date < today:
-                bday_date = NOVOSIBIRSK_TZ.localize(datetime(current_year + 1, month, day))
-
-            days_until = (bday_date - today).days
-
-            if 0 <= days_until <= 30:
-                age_info = f" (исполняется {current_year - year})" if year else ""
-                upcoming.append((days_until, name, day, month, age_info, "общий"))
+            bday = NOVOSIBIRSK_TZ.localize(datetime(today.year, month, day))
+            if bday < today:
+                bday = NOVOSIBIRSK_TZ.localize(datetime(today.year + 1, month, day))
+            days = (bday - today).days
+            if 0 <= days <= 30:
+                age = f" ({today.year - year})" if year else ""
+                upcoming.append((days, name, day, month, age, "общий"))
 
     if not upcoming:
-        bot.send_message(user_id, "В ближайшие 30 дней дней рождения не предвидится.",
-                        reply_markup=create_back_button())
+        bot.send_message(user_id, "В ближайшие 30 дней дней рождений нет.",
+                         reply_markup=create_back_button())
         return
 
     upcoming.sort()
     response = "🎂 Ближайшие дни рождения:\n"
-    for days, name, day, month, age_info, bday_type in upcoming:
+    for days, name, day, month, age, typ in upcoming:
         if days == 0:
             when = "Сегодня"
         elif days == 1:
             when = "Завтра"
         else:
             when = f"Через {days} дней"
-        response += f"• {when}: {name} ({day:02d}.{month:02d}){age_info} ({bday_type})\n"
+        response += f"• {when}: {name} ({day:02d}.{month:02d}){age} ({typ})\n"
 
     bot.send_message(user_id, response, reply_markup=create_back_button())
 
 
-def process_custom_city(message):
-    """Обработка ввода города для погоды"""
+def process_city_input(message):
+    """Обработка ввода города"""
     if message.text == "🔙 Назад":
         markup = create_main_menu_mini()
         bot.send_message(message.chat.id, "Главное меню:", reply_markup=markup)
         return
 
     if message.text.startswith('/'):
-        bot.send_message(message.chat.id, "Пожалуйста, введите название города, а не команду.")
-        bot.send_message(message.chat.id, 'Введите название города:',
-                        reply_markup=create_back_button())
-        bot.register_next_step_handler(message, process_custom_city)
+        bot.send_message(message.chat.id, "Пожалуйста, введите название города.")
+        bot.register_next_step_handler(message, process_city_input)
         return
 
-    send_weather_robust(message.chat.id, message.text, message.from_user.first_name)
+    # Отправляем сообщение о начале поиска
+    bot.send_chat_action(message.chat.id, 'typing')
+
+    # Получаем погоду
+    weather_data = get_weather_data(message.text.strip())
+
+    if not weather_data:
+        bot.send_message(message.chat.id,
+                         f'❌ Не удалось получить погоду для "{message.text}".\n'
+                         f'Проверьте название города.',
+                         reply_markup=create_back_button())
+        return
+
+    # Форматируем и отправляем
+    full_text, icon_url = format_weather_message(weather_data, message.from_user.first_name)
+    if full_text:
+        send_weather_with_icon(message.chat.id, full_text, icon_url)
+    else:
+        bot.send_message(message.chat.id,
+                         f'❌ Ошибка обработки данных для "{message.text}".',
+                         reply_markup=create_back_button())
 
 
 @bot.message_handler(func=lambda message: True)
-def handle_all_messages(message):
+def handle_all(message):
     """Обработка всех остальных сообщений"""
+    # Игнорируем команды и кнопки
     if (message.text.startswith('/') or
-        message.text == "🔙 Назад" or
-        message.text in ["🌤 Погода", "🎂 Дни рождения", "/Погода", "/Дни_рождения"] or
-        message.text in ["Добавить день рождения", "Мои дни рождения",
-                        "Общие дни рождения", "Ближайшие дни рождения"]):
+            message.text in ["🔙 Назад", "🌤 Погода", "🎂 Дни рождения"] or
+            message.text in ["Добавить день рождения", "Мои дни рождения",
+                             "Общие дни рождения", "Ближайшие дни рождения"]):
         return
 
+    # Считаем, что это город для погоды
     if message.text and len(message.text.strip()) > 1:
-        send_weather_robust(message.chat.id, message.text.strip(), message.from_user.first_name)
+        process_city_input(message)
     else:
         markup = create_main_menu_mini()
         bot.send_message(message.chat.id,
-                        "Я не понимаю ваш запрос.\n\nВыберите действие из меню:",
-                        reply_markup=markup)
+                         "Выберите действие из меню:",
+                         reply_markup=markup)
 
 
-# Загрузка данных при старте
+def check_reminders():
+    """Поток для проверки напоминаний"""
+    while running:
+        try:
+            now = datetime.now(NOVOSIBIRSK_TZ)
+            tomorrow = now + timedelta(days=1)
+
+            reminders = []
+            with data_lock:
+                for user_id, data in user_data.items():
+                    user_reminders = []
+                    for name, (day, month, year) in data["birthdays"].items():
+                        if (day, month) == (tomorrow.day, tomorrow.month):
+                            age = f" ({tomorrow.year - year} лет)" if year else ""
+                            user_reminders.append(f"Завтра день рождения у {name}{age}!")
+
+                    for name, (day, month, year) in global_birthdays.items():
+                        if (day, month) == (tomorrow.day, tomorrow.month):
+                            age = f" ({tomorrow.year - year} лет)" if year else ""
+                            user_reminders.append(f"Завтра общий день рождения у {name}{age}!")
+
+                    if user_reminders:
+                        reminders.append((user_id, user_reminders))
+
+            # Отправляем напоминания
+            for user_id, user_reminders in reminders:
+                try:
+                    bot.send_message(user_id, "\n".join(user_reminders))
+                    logger.info(f"Отправлено напоминание пользователю {user_id}")
+                except Exception as e:
+                    logger.error(f"Ошибка отправки напоминания {user_id}: {e}")
+
+            # Ждем до следующего дня
+            next_check = now.replace(hour=0, minute=0, second=0) + timedelta(days=1)
+            sleep_time = (next_check - now).total_seconds()
+            time.sleep(max(60, sleep_time))
+
+        except Exception as e:
+            logger.error(f"Ошибка в check_reminders: {e}")
+            time.sleep(3600)
+
+
+# Загрузка данных
 load_birthdays()
 
-# Запуск потока для напоминаний
-reminder_thread = threading.Thread(target=check_birthday_reminders)
-reminder_thread.daemon = True
-reminder_thread.start()
-
-# Меню команд
+# Установка команд бота
 bot.set_my_commands([
-    telebot.types.BotCommand("start", "Полное главное меню"),
+    telebot.types.BotCommand("start", "Главное меню"),
     telebot.types.BotCommand("help", "Помощь"),
-    telebot.types.BotCommand("weather", "Узнать погоду"),
-    telebot.types.BotCommand("birthday", "Управление днями рождения"),
+    telebot.types.BotCommand("weather", "Погода"),
+    telebot.types.BotCommand("birthday", "Дни рождения"),
 ])
 
 if __name__ == '__main__':
-    print("🤖 Бот запущен...")
-    print("📱 Ожидание сообщений...")
-    
-    # Добавляем обработку ошибок при запуске
-    while True:
+    logger.info("=" * 50)
+    logger.info("🤖 Бот запускается...")
+    logger.info(f"Токен: {TOKEN[:10]}...")
+    logger.info("=" * 50)
+
+    # Запускаем поток с напоминаниями
+    reminder_thread = threading.Thread(target=check_reminders, daemon=True)
+    reminder_thread.start()
+
+    # Основной цикл с обработкой ошибок
+    while running:
         try:
-            bot.polling(none_stop=True, interval=0.1, timeout=30)
+            logger.info("Бот начинает polling...")
+            bot.polling(none_stop=True, interval=1, timeout=30)
         except Exception as e:
-            print(f"❌ Ошибка в polling: {e}")
+            logger.error(f"Критическая ошибка в polling: {e}")
+            logger.info("Перезапуск через 5 секунд...")
             time.sleep(5)
