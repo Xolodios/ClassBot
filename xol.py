@@ -830,23 +830,7 @@ if __name__ == '__main__':
     restart_delay = 5  # Начальная задержка перезапуска
 
     while True:
-        try:
-            print(f"\n{'=' * 50}")
-            print(f"Запуск бота...")
-            print(f"{'=' * 50}")
-
-            bot.polling(none_stop=True, interval=0.1, timeout=30)
-
-        except Exception as e:
-            print(f"⚠️ Ошибка: {type(e).__name__}: {e}")
-            print(f"🔄 Перезапуск через {restart_delay} секунд...")
-            time.sleep(restart_delay)
-
-            # Увеличиваем задержку при повторных ошибках (но не более 60 секунд)
-            restart_delay = min(restart_delay * 1.5, 60)
-
-            # Пытаемся остановить polling
-            try:
-                bot.stop_polling()
-            except:
-                pass
+        print(f"\n{'=' * 50}")
+        print(f"Запуск бота...")
+        print(f"{'=' * 50}")
+        bot.polling(none_stop=True, interval=0.1, timeout=30)
