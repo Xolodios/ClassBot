@@ -1,0 +1,74 @@
+18 44 74 72 19 36 63 53 14 76 
+48 70 26 51 77 49 30 17 16 93 
+6 40 6 75 3 12 64 90 45 89 
+42 52 74 84 98 68 6 87 34 82 
+22 14 56 61 44 23 9 68 40 47 
+67 40 42 89 71 98 71 32 32 27 
+52 15 58 47 62 17 43 63 44 91 
+6 68 64 55 55 1 29 21 51 96 
+30 83 21 12 76 59 32 29 31 75 
+6 80 31 82 89 55 60 11 52 88 
+47b03b29038d4ba58c9155941261002
+
+def format_weather_message(weather_data, username):
+    """Форматирование сообщения о погоде из WeatherAPI"""
+    if not weather_data or 'current' not in weather_data:
+        return None, None
+
+    current = weather_data.get('current', {})
+    location = weather_data.get('location', {})
+    forecast = weather_data.get('forecast', {}).get('forecastday', [])
+
+    # Текущая погода
+    city_name = location.get('name', 'Неизвестный город')
+    country = location.get('country', '')
+    temp_c = current.get('temp_c', 'Н/Д')
+    feelslike_c = current.get('feelslike_c', 'Н/Д')
+    humidity = current.get('humidity', 'Н/Д')
+    wind_kph = current.get('wind_kph', 'Н/Д')
+    condition = current.get('condition', {}).get('text', 'Н/Д')
+
+    # Иконка
+    icon_url = current.get('condition', {}).get('icon')
+    if icon_url and icon_url.startswith('//'):
+        icon_url = 'https:' + icon_url
+
+    # Формируем текст текущей погоды
+    if country:
+        current_text = (f'🌍 Город: {city_name}, {country}\n'
+                        f'🌡 Температура: {temp_c}°C (ощущается {feelslike_c}°C)\n'
+                        f'📝 {condition}\n'
+                        f'💧 Влажность: {humidity}%\n'
+                        f'💨 Ветер: {wind_kph} км/ч')
+    else:
+        current_text = (f'🌍 Город: {city_name}\n'
+                        f'🌡 Температура: {temp_c}°C (ощущается {feelslike_c}°C)\n'
+                        f'📝 {condition}\n'
+                        f'💧 Влажность: {humidity}%\n'
+                        f'💨 Ветер: {wind_kph} км/ч')
+
+    # Прогноз
+    forecast_text = "📅 Прогноз на 3 дня:\n"
+
+    if forecast:
+        for i, day_data in enumerate(forecast[:3]):
+            date = datetime.strptime(day_data['date'], '%Y-%m-%d').strftime('%d.%m')
+            day_info = day_data.get('day', {})
+            max_temp = day_info.get('maxtemp_c', 'Н/Д')
+            min_temp = day_info.get('mintemp_c', 'Н/Д')
+            condition_day = day_info.get('condition', {}).get('text', 'Н/Д')
+
+            if i == 0:
+                day_name = "Сегодня"
+            elif i == 1:
+                day_name = "Завтра"
+            else:
+                day_name = date
+
+            forecast_text += f"• {day_name}: {condition_day}, {min_temp}°C...{max_temp}°C\n"
+    else:
+        forecast_text += "Прогноз временно недоступен"
+
+    full_text = f'Привет, {username}!\n\n{current_text}\n\n{forecast_text}'
+
+    return full_text, icon_url
