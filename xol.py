@@ -11,14 +11,15 @@ import socket
 import dns.resolver
 
 TOKEN = '7770364922:AAG4RPfB6ES_eULlr0JlJuJsyYZWC01gaS4'
-bot = telebot.TeleBot(TOKEN, threaded=True, num_threads=10)
+bot = telebot.TeleBot(TOKEN, threaded=True, num_threadings=10)
 
-proxies = {
-    'http': 'http://proxy-server:8.8.8.8',
-}
+# УДАЛЯЕМ проблемные прокси
+# proxies = {
+#     'http': 'http://proxy-server:8.8.8.8',
+# }
 
-# WeatherAPI ключ (замените на свой!)
-WEATHERAPI_KEY = '47b03b29038d4ba58c9155941261002'  # ЗАМЕНИТЕ НА СВОЙ КЛЮЧ!
+# WeatherAPI ключ
+WEATHERAPI_KEY = '47b03b29038d4ba58c9155941261002'  # Убедитесь что ключ правильный
 WEATHERAPI_URL = "https://api.weatherapi.com/v1"
 
 # Структуры данных
@@ -63,7 +64,6 @@ def load_birthdays():
 
 def save_birthdays_async():
     """Асинхронное сохранение дней рождений"""
-
     def save_task():
         try:
             # Персональные дни рождения
@@ -135,6 +135,55 @@ def create_birthdays_menu():
     markup.add(telebot.types.KeyboardButton("🔙 Назад"))
     return markup
 
+
+def get_weather_data_weatherapi(city):
+    """Получение погоды через WeatherAPI"""
+    cache_key = f"weather_{city.lower()}"
+
+    with cache_lock:
+        if cache_key in weather_cache:
+            cached_time, data = weather_cache[cache_key]
+            if time.time() - cached_time < CACHE_TTL:
+                return data
+
+    try:
+        url = f"{WEATHERAPI_URL}/forecast.json"
+        params = {
+            'key': WEATHERAPI_KEY,
+            'q': city,
+            'days': 3,
+            'lang': 'ru',
+            'aqi': 'no',
+            'alerts': 'no'
+        }
+
+        # Убираем прокси, добавляем таймаут
+        response = requests.get(url, params=params, timeout=10)
+        
+        if response.status_code == 200:
+            data = response.json()
+            with cache_lock:
+                weather_cache[cache_key] = (time.time(), data)
+            print(f"✅ WeatherAPI успешно для {city}")
+            return data
+        elif response.status_code == 403:
+            print("⚠️ Доступ к WeatherAPI заблокирован (403)")
+            return None
+        else:
+            print(f"⚠️ Ошибка API: {response.status_code}")
+            return None
+
+    except requests.exceptions.Timeout:
+        print(f"⚠️ Таймаут для WeatherAPI")
+        return None
+    except requests.exceptions.ConnectionError:
+        print(f"⚠️ Ошибка подключения к WeatherAPI")
+        return None
+    except Exception as e:
+        print(f"❌ Ошибка WeatherAPI: {e}")
+        return None
+
+
 def format_weather_message(weather_data, username):
     """Форматирование сообщения о погоде из WeatherAPI"""
     if not weather_data or 'current' not in weather_data:
@@ -198,275 +247,6 @@ def format_weather_message(weather_data, username):
 
     return full_text, icon_url
 
-def diagnose_connection():
-    """Диагностика сетевого подключения к WeatherAPI"""
-    print("\n🔍 Диагностика подключения...")
-
-    # Проверка DNS
-    try:
-        dns_resolver = dns.resolver.Resolver()
-        dns_resolver.timeout = 3
-        dns_resolver.lifetime = 3
-        answers = dns_resolver.resolve('api.weatherapi.com', 'A')
-        print(f"✅ DNS резолвинг: {answers[0].address}")
-    except Exception as e:
-        print(f"❌ Ошибка DNS: {e}")
-
-    # Проверка соединения
-    try:
-        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        sock.settimeout(5)
-        result = sock.connect_ex(('api.weatherapi.com', 443))
-        if result == 0:
-            print("✅ TCP соединение на порт 443 установлено")
-        else:
-            print(f"❌ TCP соединение не установлено (код: {result})")
-        sock.close()
-    except Exception as e:
-        print(f"❌ Ошибка соединения: {e}")
-
-    # Проверка через HTTP
-    try:
-        import requests
-        response = requests.get('https://api.weatherapi.com/v1/current.json',
-                                params={'q': 'London'}, timeout=5)
-        print(f"✅ HTTP запрос выполнен, статус: {response.status_code}")
-    except requests.exceptions.Timeout:
-        print("❌ Таймаут HTTP запроса")
-    except requests.exceptions.ConnectionError:
-        print("❌ Ошибка подключения HTTP")
-    except Exception as e:
-        print(f"❌ Другая ошибка: {e}")
-
-
-# Добавляем несколько провайдеров погоды для надежности
-WEATHER_PROVIDERS = [
-    {
-        'name': 'WeatherAPI (основной)',
-        'url': 'https://api.weatherapi.com/v1/forecast.json',
-        'key': WEATHERAPI_KEY,
-        'params': lambda city: {
-            'key': WEATHERAPI_KEY,
-            'q': city,
-            'days': 3,
-            'lang': 'ru',
-            'aqi': 'no',
-            'alerts': 'no'
-        }
-    },
-    {
-        'name': 'Open-Meteo (бесплатный, без ключа)',
-        'url': 'https://api.open-meteo.com/v1/forecast',
-        'params': lambda city: None  # Требуется геокодинг
-    }
-]
-
-
-def get_coordinates(city):
-    """Получение координат города через OpenStreetMap"""
-    try:
-        url = "https://nominatim.openstreetmap.org/search"
-        params = {
-            'q': city,
-            'format': 'json',
-            'limit': 1
-        }
-        headers = {
-            'User-Agent': 'WeatherBot/1.0'
-        }
-        response = requests.get(url, params=params, headers=headers, timeout=5)
-        if response.status_code == 200 and response.json():
-            data = response.json()[0]
-            return float(data['lat']), float(data['lon'])
-    except Exception as e:
-        print(f"Ошибка геокодинга: {e}")
-    return None, None
-
-
-def get_weather_openmeteo(city):
-    """Получение погоды через Open-Meteo (бесплатно, без ключа)"""
-    lat, lon = get_coordinates(city)
-    if not lat or not lon:
-        return None
-
-    try:
-        url = "https://api.open-meteo.com/v1/forecast"
-        params = {
-            'latitude': lat,
-            'longitude': lon,
-            'current_weather': 'true',
-            'daily': 'weathercode,temperature_2m_max,temperature_2m_min',
-            'forecast_days': 3,
-            'timezone': 'auto'
-        }
-        response = requests.get(url, params=params, timeout=5)
-        if response.status_code == 200:
-            return response.json()
-    except Exception as e:
-        print(f"Ошибка Open-Meteo: {e}")
-    return None
-
-
-def get_weather_data_with_fallback(city):
-    """Получение данных о погоде с несколькими попытками и разными провайдерами"""
-
-    # Пробуем WeatherAPI
-    data = get_weather_data_weatherapi(city)
-    if data:
-        return data, 'weatherapi'
-
-    # Пробуем Open-Meteo как fallback
-    data = get_weather_openmeteo(city)
-    if data:
-        return data, 'openmeteo'
-
-    return None, None
-
-
-def get_weather_data_weatherapi(city):
-    """Получение погоды через WeatherAPI"""
-    cache_key = f"weather_{city.lower()}"
-
-    with cache_lock:
-        if cache_key in weather_cache:
-            cached_time, data = weather_cache[cache_key]
-            if time.time() - cached_time < CACHE_TTL:
-                return data
-
-    try:
-        url = f"{WEATHERAPI_URL}/forecast.json"
-        params = {
-            'key': WEATHERAPI_KEY,
-            'q': city,
-            'days': 3,
-            'lang': 'ru',
-            'aqi': 'no',
-            'alerts': 'no'
-        }
-
-        # Пробуем с разными таймаутами
-        for timeout in [3]:
-            try:
-                response = requests.get(url, params=params, timeout=timeout)
-                if response.status_code == 200:
-                    data = response.json()
-                    with cache_lock:
-                        weather_cache[cache_key] = (time.time(), data)
-                    print(f"✅ WeatherAPI успешно для {city}")
-                    return data
-                elif response.status_code == 403:
-                    print("⚠️ Доступ к WeatherAPI заблокирован (403)")
-                    return None
-            except requests.exceptions.Timeout:
-                print(f"⚠️ Таймаут {timeout}с для WeatherAPI")
-                continue
-            except Exception as e:
-                print(f"⚠️ Ошибка: {e}")
-                continue
-
-        return None
-
-    except Exception as e:
-        print(f"❌ Ошибка WeatherAPI: {e}")
-        return None
-
-
-def format_weather_message_universal(weather_data, provider, city, username):
-    """Универсальное форматирование погоды из разных источников"""
-
-    if provider == 'weatherapi':
-        return format_weather_message(weather_data, username)
-
-    elif provider == 'openmeteo':
-        try:
-            current = weather_data.get('current_weather', {})
-            daily = weather_data.get('daily', {})
-
-            temp = current.get('temperature', 'Н/Д')
-            wind = current.get('windspeed', 'Н/Д')
-
-            # Коды погоды Open-Meteo
-            weather_codes = {
-                0: 'Ясно', 1: 'В основном ясно', 2: 'Переменная облачность',
-                3: 'Пасмурно', 45: 'Туман', 48: 'Изморозь',
-                51: 'Морось', 53: 'Морось', 55: 'Морось',
-                61: 'Дождь', 63: 'Дождь', 65: 'Дождь',
-                71: 'Снег', 73: 'Снег', 75: 'Снег',
-                80: 'Ливень', 81: 'Ливень', 82: 'Ливень',
-                95: 'Гроза'
-            }
-
-            code = current.get('weathercode', 0)
-            condition = weather_codes.get(code, 'Неизвестно')
-
-            text = (f'🌍 Город: {city}\n'
-                    f'🌡 Температура: {temp}°C\n'
-                    f'📝 {condition}\n'
-                    f'💨 Ветер: {wind} км/ч')
-
-            return text, None
-
-        except Exception as e:
-            print(f"Ошибка форматирования Open-Meteo: {e}")
-            return None, None
-
-    return None, None
-
-
-def send_weather_robust(user_id, city, username):
-    """Надежная отправка погоды с несколькими источниками"""
-
-    def weather_task():
-        # Сначала пытаемся получить из кэша
-        cache_key = f"weather_{city.lower()}"
-        with cache_lock:
-            if cache_key in weather_cache:
-                cached_time, cached_data = weather_cache[cache_key]
-                if time.time() - cached_time < CACHE_TTL:
-                    # Используем кэшированные данные
-                    provider = cached_data.get('provider', 'weatherapi')
-                    if provider == 'weatherapi':
-                        full_text, icon_url = format_weather_message(cached_data['data'], username)
-                    else:
-                        full_text, icon_url = format_weather_message_universal(
-                            cached_data['data'], provider, city, username)
-
-                    if full_text:
-                        send_weather_message(user_id, full_text, icon_url, cached=True)
-                        return
-
-        # Пробуем получить свежие данные
-        data, provider = get_weather_data_with_fallback(city)
-
-        if not data:
-            bot.send_message(user_id,
-                             f'❌ Не удалось получить погоду для города "{city}".\n'
-                             f'Проблемы с подключением к сервисам погоды.\n'
-                             f'Попробуйте позже.',
-                             reply_markup=create_back_button())
-            return
-
-        # Кэшируем результат
-        with cache_lock:
-            weather_cache[cache_key] = (time.time(), {
-                'data': data,
-                'provider': provider
-            })
-
-        # Форматируем и отправляем
-        if provider == 'weatherapi':
-            full_text, icon_url = format_weather_message(data, username)
-        else:
-            full_text, icon_url = format_weather_message_universal(data, provider, city, username)
-
-        if full_text:
-            send_weather_message(user_id, full_text, icon_url)
-        else:
-            bot.send_message(user_id, f'❌ Ошибка обработки данных погоды для "{city}".',
-                             reply_markup=create_back_button())
-
-    threading.Thread(target=weather_task, daemon=True).start()
-
 
 def send_weather_message(user_id, full_text, icon_url, cached=False):
     """Отправка сообщения с погодой"""
@@ -475,7 +255,7 @@ def send_weather_message(user_id, full_text, icon_url, cached=False):
 
     if icon_url:
         try:
-            response = requests.get(icon_url, stream=True, timeout=3)
+            response = requests.get(icon_url, stream=True, timeout=5)
             if response.status_code == 200:
                 img_data = BytesIO()
                 for chunk in response.iter_content(1024):
@@ -495,6 +275,45 @@ def send_weather_message(user_id, full_text, icon_url, cached=False):
     else:
         bot.send_message(user_id, full_text,
                          reply_markup=create_back_button())
+
+
+def send_weather_robust(user_id, city, username):
+    """Надежная отправка погоды"""
+    def weather_task():
+        # Проверяем кэш
+        cache_key = f"weather_{city.lower()}"
+        with cache_lock:
+            if cache_key in weather_cache:
+                cached_time, cached_data = weather_cache[cache_key]
+                if time.time() - cached_time < CACHE_TTL:
+                    full_text, icon_url = format_weather_message(cached_data, username)
+                    if full_text:
+                        send_weather_message(user_id, full_text, icon_url, cached=True)
+                        return
+
+        # Получаем свежие данные
+        data = get_weather_data_weatherapi(city)
+
+        if not data:
+            bot.send_message(user_id,
+                           f'❌ Не удалось получить погоду для города "{city}".\n'
+                           f'Проверьте название города или попробуйте позже.',
+                           reply_markup=create_back_button())
+            return
+
+        # Кэшируем
+        with cache_lock:
+            weather_cache[cache_key] = (time.time(), data)
+
+        # Отправляем
+        full_text, icon_url = format_weather_message(data, username)
+        if full_text:
+            send_weather_message(user_id, full_text, icon_url)
+        else:
+            bot.send_message(user_id, f'❌ Ошибка обработки данных погоды для "{city}".',
+                           reply_markup=create_back_button())
+
+    threading.Thread(target=weather_task, daemon=True).start()
 
 
 def check_birthday_reminders():
@@ -539,39 +358,35 @@ def check_birthday_reminders():
 
 
 # Обработчики команд
-
 @bot.message_handler(commands=['start'])
 def start(message):
-    """Полное главное меню с подробным описанием (только при /start)"""
+    """Полное главное меню с подробным описанием"""
     markup = create_main_menu_full()
-
-    text = (
-        '👋 Привет! Я бот, который помогает помнить о важном и быть в курсе погоды.\n\n'
-        '📌 Вот что я умею:\n'
-        '1️⃣ Напоминать о днях рождения\n'
-        '— Просто добавьте имя и дату рождения друга или родственника\n'
-        '— Я сам напомню вам за день до праздника 🎉\n'
-        '— Можно посмотреть весь список или ближайшие дни рождения\n\n'
-        '2️⃣ Показывать погоду\n'
-        '— Мгновенно выдам прогноз по любому городу\n'
-        '— Расскажу: температура, ощущается, влажность, ветер, описание\n'
-        '— А ещё дам прогноз на 3 дня вперёд ☀️🌧🌨\n\n'
-        '👇 Выберите нужный раздел в меню ниже:')
-
+    text = ('👋 Привет! Я бот, который помогает помнить о важном и быть в курсе погоды.\n\n'
+            '📌 Вот что я умею:\n'
+            '1️⃣ Напоминать о днях рождения\n'
+            '— Просто добавьте имя и дату рождения друга или родственника\n'
+            '— Я сам напомню вам за день до праздника 🎉\n'
+            '— Можно посмотреть весь список или ближайшие дни рождения\n\n'
+            '2️⃣ Показывать погоду\n'
+            '— Мгновенно выдам прогноз по любому городу\n'
+            '— Расскажу: температура, ощущается, влажность, ветер, описание\n'
+            '— А ещё дам прогноз на 3 дня вперёд ☀️🌧🌨\n\n'
+            '👇 Выберите нужный раздел в меню ниже:')
     bot.send_message(message.chat.id, text, reply_markup=markup)
 
 
-@bot.message_handler(commands=['помощь', 'help', 'Помощь', 'Help'])
+@bot.message_handler(commands=['помощь', 'help'])
 def help_command(message):
-    """Команда помощи - показывает полное меню"""
+    """Команда помощи"""
     start(message)
 
 
-@bot.message_handler(commands=['погода', 'Погода', '/weather', '/Weather'])
+@bot.message_handler(commands=['погода', 'weather'])
 def weather_command_handler(message):
     """Обработчик команды погоды"""
     bot.send_message(message.chat.id, 'Введите название города:',
-                     reply_markup=create_back_button())
+                    reply_markup=create_back_button())
     bot.register_next_step_handler(message, process_custom_city)
 
 
@@ -579,11 +394,11 @@ def weather_command_handler(message):
 def weather_button_handler(message):
     """Обработчик кнопки погоды"""
     bot.send_message(message.chat.id, 'Введите название города:',
-                     reply_markup=create_back_button())
+                    reply_markup=create_back_button())
     bot.register_next_step_handler(message, process_custom_city)
 
 
-@bot.message_handler(commands=['дни_рождения', 'Дни_рождения', '/birthday', '/Birthday'])
+@bot.message_handler(commands=['дни_рождения', 'birthday'])
 def birthday_command_handler(message):
     """Обработчик команды дней рождения"""
     birthday_menu_handler(message)
@@ -591,14 +406,14 @@ def birthday_command_handler(message):
 
 @bot.message_handler(func=lambda message: message.text in ["🎂 Дни рождения", "/Дни_рождения", "Дни рождения"])
 def birthday_menu_handler(message):
-    """Обработчик кнопки дней рождения - показывает меню дней рождения"""
+    """Обработчик кнопки дней рождения"""
     markup = create_birthdays_menu()
     bot.send_message(message.chat.id, "Выберите действие:", reply_markup=markup)
 
 
 @bot.message_handler(func=lambda message: message.text == "🔙 Назад")
 def back_handler(message):
-    """Обработчик кнопки Назад - всегда возвращает в мини-главное меню"""
+    """Обработчик кнопки Назад"""
     markup = create_main_menu_mini()
     bot.send_message(message.chat.id, "Главное меню:", reply_markup=markup)
 
@@ -613,7 +428,7 @@ def handle_birthday_actions(message):
     """Обработка действий с днями рождения"""
     if message.text == "Добавить день рождения":
         bot.send_message(message.chat.id, "Введите имя человека:",
-                         reply_markup=create_back_button())
+                        reply_markup=create_back_button())
         bot.register_next_step_handler(message, process_name_step)
     elif message.text == "Мои дни рождения":
         list_birthdays(message, personal=True)
@@ -626,23 +441,21 @@ def handle_birthday_actions(message):
 def process_name_step(message):
     """Обработка ввода имени для дня рождения"""
     if message.text == "🔙 Назад":
-        # Возвращаемся в меню дней рождения
         markup = create_birthdays_menu()
         bot.send_message(message.chat.id, "Выберите действие:", reply_markup=markup)
         return
 
     bot.send_message(message.chat.id,
-                     f"Введите дату рождения для {message.text} (в формате ДД.ММ.ГГГГ, например, 15.05.1990):\n(Год можно пропустить)",
-                     reply_markup=create_back_button())
+                    f"Введите дату рождения для {message.text} (в формате ДД.ММ.ГГГГ, например, 15.05.1990):\n(Год можно пропустить)",
+                    reply_markup=create_back_button())
     bot.register_next_step_handler(message, process_date_step, message.text)
 
 
 def process_date_step(message, name):
     """Обработка ввода даты рождения"""
     if message.text == "🔙 Назад":
-        # Возвращаемся к вводу имени
         bot.send_message(message.chat.id, "Введите имя человека:",
-                         reply_markup=create_back_button())
+                        reply_markup=create_back_button())
         bot.register_next_step_handler(message, process_name_step)
         return
 
@@ -668,13 +481,13 @@ def process_date_step(message, name):
 
         age_info = f" (будет {datetime.now().year - year} лет)" if year else ""
         bot.send_message(user_id, f"✅ День рождения {name} ({day:02d}.{month:02d}{age_info}) сохранен!",
-                         reply_markup=create_back_button())
+                        reply_markup=create_back_button())
 
     except (ValueError, IndexError) as e:
         print(e)
         bot.send_message(message.chat.id,
-                         "❌ Ошибка! Введите дату в формате ДД.ММ или ДД.ММ.ГГГГ (например, 15.05 или 15.05.1990)",
-                         reply_markup=create_back_button())
+                        "❌ Ошибка! Введите дату в формате ДД.ММ или ДД.ММ.ГГГГ (например, 15.05 или 15.05.1990)",
+                        reply_markup=create_back_button())
         bot.register_next_step_handler(message, process_date_step, name)
 
 
@@ -687,7 +500,7 @@ def list_birthdays(message, personal=True):
         with data_lock:
             if not user_data[user_id]["birthdays"]:
                 bot.send_message(user_id, "У вас нет сохраненных персональных дней рождений.",
-                                 reply_markup=create_back_button())
+                                reply_markup=create_back_button())
                 return
 
             response = "📅 Ваши дни рождения:\n"
@@ -697,7 +510,7 @@ def list_birthdays(message, personal=True):
     else:
         if not global_birthdays:
             bot.send_message(user_id, "Нет сохраненных общих дней рождений.",
-                             reply_markup=create_back_button())
+                            reply_markup=create_back_button())
             return
 
         response = "📅 Общие дни рождения:\n"
@@ -714,7 +527,6 @@ def show_nearest_birthdays(message):
     user_id = message.chat.id
     init_user_data(user_id)
 
-    # Используем новосибирское время
     today = datetime.now(NOVOSIBIRSK_TZ)
     upcoming = []
 
@@ -750,7 +562,7 @@ def show_nearest_birthdays(message):
 
     if not upcoming:
         bot.send_message(user_id, "В ближайшие 30 дней дней рождения не предвидится.",
-                         reply_markup=create_back_button())
+                        reply_markup=create_back_button())
         return
 
     upcoming.sort()
@@ -774,11 +586,10 @@ def process_custom_city(message):
         bot.send_message(message.chat.id, "Главное меню:", reply_markup=markup)
         return
 
-    # Проверяем, что это не команда
     if message.text.startswith('/'):
         bot.send_message(message.chat.id, "Пожалуйста, введите название города, а не команду.")
         bot.send_message(message.chat.id, 'Введите название города:',
-                         reply_markup=create_back_button())
+                        reply_markup=create_back_button())
         bot.register_next_step_handler(message, process_custom_city)
         return
 
@@ -787,24 +598,21 @@ def process_custom_city(message):
 
 @bot.message_handler(func=lambda message: True)
 def handle_all_messages(message):
-    """Обработка всех остальных сообщений (ввод города)"""
-    # Игнорируем команды и кнопки, которые уже обработаны
+    """Обработка всех остальных сообщений"""
     if (message.text.startswith('/') or
-            message.text == "🔙 Назад" or
-            message.text in ["🌤 Погода", "🎂 Дни рождения", "/Погода", "/Дни_рождения"] or
-            message.text in ["Добавить день рождения", "Мои дни рождения",
-                             "Общие дни рождения", "Ближайшие дни рождения"]):
+        message.text == "🔙 Назад" or
+        message.text in ["🌤 Погода", "🎂 Дни рождения", "/Погода", "/Дни_рождения"] or
+        message.text in ["Добавить день рождения", "Мои дни рождения",
+                        "Общие дни рождения", "Ближайшие дни рождения"]):
         return
 
-    # Если сообщение не пустое, считаем его городом для погоды
     if message.text and len(message.text.strip()) > 1:
         send_weather_robust(message.chat.id, message.text.strip(), message.from_user.first_name)
     else:
-        # Показываем мини-меню для некорректного ввода
         markup = create_main_menu_mini()
         bot.send_message(message.chat.id,
-                         "Я не понимаю ваш запрос.\n\nВыберите действие из меню:",
-                         reply_markup=markup)
+                        "Я не понимаю ваш запрос.\n\nВыберите действие из меню:",
+                        reply_markup=markup)
 
 
 # Загрузка данных при старте
@@ -826,11 +634,11 @@ bot.set_my_commands([
 if __name__ == '__main__':
     print("🤖 Бот запущен...")
     print("📱 Ожидание сообщений...")
-
-    restart_delay = 5  # Начальная задержка перезапуска
-
+    
+    # Добавляем обработку ошибок при запуске
     while True:
-        print(f"\n{'=' * 50}")
-        print(f"Запуск бота...")
-        print(f"{'=' * 50}")
-        bot.polling(none_stop=True, interval=0.1, timeout=30)
+        try:
+            bot.polling(none_stop=True, interval=0.1, timeout=30)
+        except Exception as e:
+            print(f"❌ Ошибка в polling: {e}")
+            time.sleep(5)
